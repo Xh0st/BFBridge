@@ -16,6 +16,7 @@ Rulează pe calculatorul la care este conectată casa de marcat, funcționând c
   - **Datecs:** Extragere automată direct prin serverul COM ActiveX Datecs DUDE (`dude.CFD_DUDE`), fără a mai necesita deschiderea manuală a aplicației `DudeFrontApplication.exe`.
   - **Tremol:** Declanșare automată prin comanda nativă `L|DDMMYY|DDMMYY|1` executată prin `ServerTremol.exe` / `ZekaFP`.
   - **Planificare lunară automată:** Puntea verifică periodic și descarcă automat extrasele lunii precedente în primele zile ale fiecărei luni (`anaf_monthly_downloads.json`).
+  - **Sursă ANAF explicită (`ANAF_SOURCE`):** ErpNet.FP nu generează pachetele ANAF A4200 (e doar strat de emitere). Când `FISCAL_DRIVER=erpnet`, setează `ANAF_SOURCE` la `datecs` sau `tremol` ca să indici ce utilitar de producător face exportul. Pe gol (`""`) se moștenește `FISCAL_DRIVER` doar dacă e `datecs`/`tremol`; altfel exportul ANAF este **omis** (nu se mai presupune Datecs implicit — o casă Tremol cu `erpnet` nu mai declanșează greșit DUDE).
   - **Preluare și atașare automată:** Componenta `AnafXmlWatcher` monitorizează folderele (`C:\Datecs\ANAF`, `C:\ServerTremol\ANAF`, `C:\ServerTremol\RapoarteTXT`, `done`) și transmite automat pachetele în Sincrona, atașându-le la Rapoartele Z corespunzătoare.
 - **Declanșare la cerere din Cloud și Local:**
   - Direct din aplicația Sincrona: butonul **„Descarcă fișiere ANAF din casă”** din `https://sincrona.ro/invoices?tab=accounting`.
@@ -60,6 +61,7 @@ Fișierul de configurare `config.json` se generează automat la prima pornire sa
   "DATECS_BAUDRATE": 115200,
   "DATECS_ANAF_DIR": "C:\\Datecs\\ANAF",
   "ANAF_AUTO_MONTHLY_DOWNLOAD": true,
+  "ANAF_SOURCE": "",
   "TREMOL_IN_DIR": "C:\\ServerTremol\\Bonuri",
   "TREMOL_OUT_DIR": "C:\\ServerTremol",
   "ANAF_XML_DIRS": [

@@ -18,6 +18,7 @@ import glob
 import http.server
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import socket
@@ -28,6 +29,7 @@ from collections import OrderedDict
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -75,11 +77,38 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
     handlers=[
-        logging.FileHandler(BRIDGE_LOG_FILE, encoding="utf-8"),
+        RotatingFileHandler(BRIDGE_LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"),
         logging.StreamHandler(sys.stdout)
     ]
 )
 logger = logging.getLogger("SincronaBridge")
+
+def _prune_errors_file(days: int = 30, max_bytes: int = 5 * 1024 * 1024):
+    if not os.path.exists(ERRORS_LOG_FILE):
+        return
+    try:
+        if os.path.getsize(ERRORS_LOG_FILE) <= max_bytes:
+            return
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        kept = []
+        with open(ERRORS_LOG_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    if str(rec.get("timestamp") or "") >= cutoff:
+                        kept.append(s)
+                except Exception:
+                    continue
+        if len(kept) > 2000:
+            kept = kept[-2000:]
+        with open(ERRORS_LOG_FILE, "w", encoding="utf-8") as f:
+            for s in kept:
+                f.write(s + "\n")
+    except Exception:
+        pass
 
 def log_error(source: str, code: str, message: str, extra: dict = None):
     entry = {
@@ -91,6 +120,7 @@ def log_error(source: str, code: str, message: str, extra: dict = None):
     }
     logger.error(f"[{source}] {code}: {message} {extra or ''}")
     try:
+        _prune_errors_file()
         with open(ERRORS_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
@@ -155,6 +185,9 @@ DEFAULT_CONFIG = {
     "ANAF_XML_DIRS": [],
     "ANAF_XML_SCAN_SECONDS": 60,
     "ANAF_XML_MAX_AGE_DAYS": 45,
+    # Sursa exportului ANAF A4200 când driverul activ NU-l produce nativ (ex. ErpNet.FP):
+    # 'datecs' | 'tremol' | '' (auto: moștenește FISCAL_DRIVER doar dacă e datecs/tremol).
+    "ANAF_SOURCE": "",
 }
 
 _cfg_lock = threading.Lock()
@@ -1726,15 +1759,22 @@ def trigger_anaf_download(from_date: str = "", to_date: str = "") -> dict:
         return driver._download_anaf_via_dude(from_date, to_date)
 
     cfg = get_config()
-    driver_name = (cfg.get("FISCAL_DRIVER") or "datecs").lower()
-    if driver_name == "tremol":
+    # Driverul activ nu produce nativ pachetul ANAF (tipic ErpNet.FP, care e doar strat de emitere).
+    # Alegem sursa exportului EXPLICIT din ANAF_SOURCE; dacă e gol, moștenim FISCAL_DRIVER doar
+    # când e un producător real (datecs/tremol). NU mai presupunem Datecs implicit: o casă Tremol
+    # cu FISCAL_DRIVER=erpnet ar fi declanșat greșit DUDE și exportul ANAF ar fi eșuat în tăcere.
+    anaf_source = (cfg.get("ANAF_SOURCE") or "").strip().lower()
+    if anaf_source not in ("datecs", "tremol"):
+        fiscal_driver = (cfg.get("FISCAL_DRIVER") or "").strip().lower()
+        anaf_source = fiscal_driver if fiscal_driver in ("datecs", "tremol") else ""
+    if anaf_source == "tremol":
         d = TremolDriver(
             in_dir=cfg.get("TREMOL_IN_DIR", r"C:\ServerTremol\Bonuri"),
             out_dir=cfg.get("TREMOL_OUT_DIR", r"C:\ServerTremol"),
             timeout_s=cfg.get("TIMEOUT_SECONDS", 45),
         )
         return d._download_anaf_via_tremol(from_date, to_date)
-    else:
+    if anaf_source == "datecs":
         d = DatecsDriver(
             in_dir=cfg.get("DATECS_IN_DIR", r"C:\Datecs\In"),
             out_dir=cfg.get("DATECS_OUT_DIR", r"C:\Datecs\Out"),
@@ -1742,6 +1782,22 @@ def trigger_anaf_download(from_date: str = "", to_date: str = "") -> dict:
             timeout_s=cfg.get("TIMEOUT_SECONDS", 45),
         )
         return d._download_anaf_via_dude(from_date, to_date)
+    # Driver fără export ANAF nativ (ex. ErpNet.FP) și fără ANAF_SOURCE configurat:
+    # nu presupunem producătorul, raportăm clar în loc să declanșăm un utilitar greșit.
+    logger.warning(
+        "[ANAF] Driverul activ '%s' nu exportă pachete ANAF, iar ANAF_SOURCE nu e setat "
+        "('datecs'/'tremol'). Export ANAF omis.",
+        cfg.get("FISCAL_DRIVER"),
+    )
+    return {
+        "ok": False,
+        "error": "ANAF_SOURCE_NECONFIGURAT",
+        "message": (
+            "Driverul activ (ex. ErpNet.FP) nu generează pachetele ANAF A4200. "
+            "Setați ANAF_SOURCE='datecs' sau 'tremol' (în config.json sau din panoul local "
+            "http://127.0.0.1:8002/) ca să indicați utilitarul de producător care face exportul."
+        ),
+    }
 
 
 # ==================== CLOUD API & WEBSOCKET ENGINE ====================
@@ -2087,19 +2143,25 @@ def _save_record(ref: str, **rec) -> dict:
         return dict(data[ref])
 
 
+def _dec_money(v) -> Decimal:
+    return Decimal(str(v or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def _money(v) -> float:
-    return round(float(v or 0) + 0.0, 2)
+    return float(_dec_money(v))
 
 
 def build_offline_receipt(body: dict, prof: dict) -> dict:
     """Bonul în formatul joburilor din Sincrona (aceleași drivere: ErpNet.FP / Datecs / Tremol)."""
     vat_map = {str(k): int(v) for k, v in (prof.get("vat_to_tax_group") or {"21": 1, "11": 2, "0": 3}).items()}
     items = []
-    total = 0.0
+    total_dec = Decimal("0.00")
     for ln in body.get("lines") or []:
-        qty = float(ln.get("qty") or 0)
-        price = _money(ln.get("unit_price"))
-        if qty <= 0 or price <= 0:
+        qty_dec = Decimal(str(ln.get("qty") or 0))
+        price_dec = _dec_money(ln.get("unit_price"))
+        qty = float(qty_dec)
+        price = float(price_dec)
+        if qty_dec <= 0 or price_dec <= 0:
             raise FiscalException("INVALID_LINE", "Fiecare rând are nevoie de cantitate și preț mai mari decât zero.")
         rate = str(int(round(float(ln.get("vat_rate", 21) or 0))))
         if rate not in vat_map:
@@ -2107,16 +2169,19 @@ def build_offline_receipt(body: dict, prof: dict) -> dict:
         text = sanitize_comment_text(str(ln.get("name") or "Produs"), 36) or "Produs"
         items.append({"text": text, "quantity": qty, "unit": str(ln.get("unit") or "buc")[:6], "unitPrice": price,
                       "taxGroup": vat_map[rate]})
-        total += qty * price
+        total_dec += (qty_dec * price_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     if not items:
         raise FiscalException("EMPTY_RECEIPT", "Bonul nu are niciun produs.")
-    total = round(total, 2)
+    total = float(total_dec)
     payments = []
+    paid_dec = Decimal("0.00")
     for p in body.get("payments") or [{"amount": total, "method": "numerar"}]:
         method = str(p.get("method") or "numerar").lower()
-        payments.append({"amount": _money(p.get("amount")), "paymentType": "card" if method in ("card", "pos") else "cash"})
-    if abs(sum(p["amount"] for p in payments) - total) > 0.009:
-        raise FiscalException("PAYMENT_TOTAL", f"Plata ({sum(p['amount'] for p in payments):.2f}) trebuie să fie egală cu totalul bonului ({total:.2f}).")
+        amt_dec = _dec_money(p.get("amount"))
+        paid_dec += amt_dec
+        payments.append({"amount": float(amt_dec), "paymentType": "card" if method in ("card", "pos") else "cash"})
+    if abs(paid_dec - total_dec) > Decimal("0.009"):
+        raise FiscalException("PAYMENT_TOTAL", f"Plata ({paid_dec:.2f}) trebuie să fie egală cu totalul bonului ({total_dec:.2f}).")
     ref = body["client_ref"]
     receipt = {"uniqueSaleNumber": f"of-{ref}"[:64], "items": items, "payments": payments}
     payload = {
@@ -2364,6 +2429,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <textarea id="anafDirs" rows="3" style="width:100%;font-family:monospace" placeholder="C:\Datecs\ANAF&#10;C:\ServerTremol\ANAF"></textarea>
         <small>Folderele în care DUDE, utilitarul Tremol sau simulatorul salvează fișierele XML ale rapoartelor Z. Puntea le trimite automat în Sincrona și le atașează la Raportul Z (Facturi › Contabilitate › Rapoarte Z).</small>
       </div>
+      <div class="field">
+        <label for="anafSource">Sursă export ANAF (când driverul activ e ErpNet.FP)</label>
+        <select id="anafSource">
+          <option value="">Auto (după driverul fiscal, dacă e Datecs/Tremol)</option>
+          <option value="datecs">Datecs DUDE (COM ActiveX)</option>
+          <option value="tremol">Tremol ServerTremol (comanda L)</option>
+        </select>
+        <small>ErpNet.FP nu generează pachetele ANAF A4200. Alege ce utilitar de producător face exportul. Pe „Auto", dacă driverul activ e ErpNet.FP fără sursă setată, exportul ANAF este omis (nu mai presupune Datecs implicit).</small>
+      </div>
 
       <div style="background:rgba(255,255,255,0.03);padding:14px;border-radius:6px;margin-top:12px;border:1px solid var(--border);">
         <strong style="display:block;margin-bottom:8px;font-size:0.95rem;">📥 Extragere Manuală Pachete ANAF (Datecs / ServerTremol)</strong>
@@ -2479,6 +2553,7 @@ async function loadData() {
     document.getElementById('tremolIn').value = c.TREMOL_IN_DIR || '';
     document.getElementById('tremolOut').value = c.TREMOL_OUT_DIR || '';
     document.getElementById('anafDirs').value = (Array.isArray(c.ANAF_XML_DIRS) ? c.ANAF_XML_DIRS : String(c.ANAF_XML_DIRS || '').split(';')).filter(Boolean).join('\n');
+    document.getElementById('anafSource').value = c.ANAF_SOURCE || '';
     document.getElementById('apiUrl').value = c.API_URL || '';
     document.getElementById('wsUrl').value = c.WS_URL || '';
     setPrevMonthDates();
@@ -2551,6 +2626,7 @@ async function saveConfiguration() {
     TREMOL_IN_DIR: document.getElementById('tremolIn').value.trim(),
     TREMOL_OUT_DIR: document.getElementById('tremolOut').value.trim(),
     ANAF_XML_DIRS: document.getElementById('anafDirs').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean),
+    ANAF_SOURCE: document.getElementById('anafSource').value,
     API_URL: document.getElementById('apiUrl').value.trim(),
     WS_URL: document.getElementById('wsUrl').value.trim()
   };

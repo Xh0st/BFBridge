@@ -21,6 +21,7 @@ config.json
 # Temporary files
 *.tmp
 *.bak
+*.exe
 python_libs/
 github_release.py
 
@@ -30,5 +31,10 @@ venv/
 env/
 file_usn_journal.json
 offline_fiscal_journal.json
+offline_profile.json
+offline_records.json
+simulator_state.json
+bon_*.json
+anaf_xml/
 anaf_xml_sent.json
 anaf_monthly_downloads.json
