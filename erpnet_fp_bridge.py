@@ -1891,6 +1891,31 @@ class ResilientWebSocketClient:
         host = urlparse(api).netloc or "api.sincrona.ro"
         return f"{ws_scheme}://{host}/ws/device/fiscal-printer"
 
+    def _ws_connect_kwargs(self, headers: dict) -> dict:
+        header_kw = "extra_headers"
+        try:
+            import inspect
+            params = inspect.signature(websockets.connect).parameters
+            if "additional_headers" in params:
+                header_kw = "additional_headers"
+            elif "extra_headers" in params:
+                header_kw = "extra_headers"
+            else:
+                ver_major = int(str(getattr(websockets, "__version__", "13")).split(".")[0])
+                header_kw = "additional_headers" if ver_major >= 14 else "extra_headers"
+        except Exception:
+            try:
+                ver_major = int(str(getattr(websockets, "__version__", "13")).split(".")[0])
+                header_kw = "additional_headers" if ver_major >= 14 else "extra_headers"
+            except Exception:
+                header_kw = "extra_headers"
+        return {
+            header_kw: headers,
+            "ping_interval": 20,
+            "ping_timeout": 20,
+            "close_timeout": 10,
+        }
+
     async def _run_loop(self):
         backoff = 2
         while not self.stop_event.is_set():
@@ -1910,20 +1935,13 @@ class ResilientWebSocketClient:
 
             logger.info(f"[WebSocket] Conectare la {ws_url}...")
             try:
-                extra_headers = {
+                req_headers = {
                     "X-Device-Token": token,
                     "User-Agent": "SincronaBridge/2.0",
                 }
-                async with websockets.connect(
-                    ws_target_url,
-                    additional_headers=extra_headers,
-                    ping_interval=20,
-                    ping_timeout=15,
-                    close_timeout=10,
-                ) as ws:
-                    logger.info("[WebSocket] Conexiune stabilită cu succes!")
-                    update_state(connected_ws=True, last_error=None)
-                    backoff = 2
+                ws_kwargs = self._ws_connect_kwargs(req_headers)
+                async with websockets.connect(ws_target_url, **ws_kwargs) as ws:
+                    logger.info("[WebSocket] Handshake stabilit, așteptare confirmare înregistrare...")
 
                     # Mesaj de inițializare
                     await ws.send(json.dumps({
@@ -1934,11 +1952,31 @@ class ResilientWebSocketClient:
                     }))
 
                     while not self.stop_event.is_set():
-                        msg_raw = await ws.recv()
+                        try:
+                            msg_raw = await asyncio.wait_for(ws.recv(), timeout=25.0)
+                        except asyncio.TimeoutError:
+                            await ws.send(json.dumps({"action": "ping", "time": time.time()}))
+                            continue
+
                         update_state(last_ws_msg_ts=datetime.now().isoformat(timespec="seconds"))
                         try:
                             msg = json.loads(msg_raw)
                         except Exception:
+                            continue
+
+                        if msg.get("action") == "registered":
+                            update_state(connected_ws=True, connected_cloud=True, last_error=None)
+                            backoff = 2
+                            logger.info(
+                                f"[WebSocket] Conexiune activă în timp real "
+                                f"(connector={msg.get('connector_id')}, branch={msg.get('branch_id')})!"
+                            )
+                            continue
+
+                        if msg.get("action") == "pong":
+                            if not get_state().get("connected_ws"):
+                                update_state(connected_ws=True, connected_cloud=True, last_error=None)
+                                backoff = 2
                             continue
 
                         # Răspuns la Ping
@@ -2067,7 +2105,7 @@ def run_http_polling():
                 update_state(connected_cloud=False)
         except Exception as e:
             update_state(connected_cloud=False)
-        time.sleep(3)
+        time.sleep(10 if get_state().get("connected_ws") else 3)
 
 
 # ==================== MOD OFFLINE (FĂRĂ INTERNET) ====================

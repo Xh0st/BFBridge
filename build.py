@@ -21,6 +21,7 @@ def build():
         sys.executable,
         "-m", "nuitka",
         "--standalone",
+        "--lto=no",
         "--windows-console-mode=disable",
         "--assume-yes-for-downloads",
         "--enable-plugin=anti-bloat",
